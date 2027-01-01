@@ -4,7 +4,7 @@ Pure stdlib. Key from env DEXPLOIT_API_KEY only. No TG, no buying.
 Screen: age>24h, mcap 10k-300k USD, vol24h>=1000 USD. Only qualified pools saved.
 """
 import base64, collections, hashlib, json, os, socket, ssl, struct, sys
-import threading, time, urllib.request
+import threading, time, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "3000"))
@@ -16,6 +16,9 @@ TRIG_COUNT = int(os.environ.get("TRIG_COUNT_1M", "10"))
 TRIG_NET_SOL = float(os.environ.get("TRIG_NET_SOL_1M", "2"))
 TRIG_RISE_PCT = float(os.environ.get("TRIG_RISE_PCT_1M", "3"))
 TRIG_COOLDOWN = int(os.environ.get("TRIG_COOLDOWN_SEC", "600"))
+# Osaka webhook: base URL e.g. https://api.sheng.hidns.vip:8443/dexploit
+WEBHOOK_URL = os.environ.get("OSAKA_WEBHOOK_URL", "").rstrip("/")
+WEBHOOK_TOKEN = os.environ.get("OSAKA_WEBHOOK_TOKEN", "")
 
 QUOTE_SYMS = {"SOL", "WSOL", "USDC", "USDT", "USD1", "USDS", "PYUSD", "FDUSD", "DAI"}
 QUOTE_MINTS = {
@@ -32,6 +35,8 @@ state = {
     "ws_connected": False, "ws_msgs": 0, "ws_swaps": 0, "ws_disconnects": 0,
     "ws_last_msg_at": None, "ws_error": None,
     "triggers": 0, "recent_triggers": [],
+    "webhook_queue": 0, "webhook_last_ack_at": None, "webhook_error": None,
+    "webhook_heartbeat_at": None,
 }
 lock = threading.Lock()
 windows = {}          # pool -> deque[(ts, is_buy, sol, price)]
@@ -238,10 +243,101 @@ def on_swap(pool, ts, is_buy, sol, price):
             "count_1m": len(dq), "net_sol_1m": round(net, 4), "rise_pct_1m": round(rise, 2),
             "mcap_at_screen": meta.get("mcap"), "vol24_at_screen": meta.get("vol24")}
 
+# ---------- Osaka webhook (push, queue, retry, heartbeat) ----------
+def _queue_path():
+    return os.path.join(DATA_DIR, "webhook_queue.jsonl")
+
+def _queue_load():
+    try:
+        with open(_queue_path()) as f:
+            return [json.loads(x) for x in f if x.strip()]
+    except Exception:
+        return []
+
+def _queue_save(items):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = _queue_path() + ".tmp"
+    with open(tmp, "w") as f:
+        for it in items:
+            f.write(json.dumps(it, ensure_ascii=False) + "\n")
+    os.replace(tmp, _queue_path())
+    with lock:
+        state["webhook_queue"] = len(items)
+
+def webhook_enqueue(trig):
+    item = {"id": uuid.uuid4().hex, "type": "trigger", "sent_at": time.time(), "trigger": trig}
+    items = _queue_load() + [item]
+    _queue_save(items[-500:])  # cap queue, oldest dropped beyond 500
+    return item
+
+def _post_json(path, payload, timeout=15):
+    req = urllib.request.Request(
+        WEBHOOK_URL + path, data=json.dumps(payload).encode(), method="POST",
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {WEBHOOK_TOKEN}",
+                 "User-Agent": "dexploit-shadow/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, json.loads(r.read() or b"{}")
+
+def webhook_loop():
+    if not WEBHOOK_URL or not WEBHOOK_TOKEN:
+        with lock:
+            state["webhook_error"] = "OSAKA_WEBHOOK_URL/TOKEN not set"
+        log("webhook not configured, queue only")
+        # still track queue size
+        while True:
+            with lock:
+                state["webhook_queue"] = len(_queue_load())
+            time.sleep(60)
+    backoff = 5
+    while True:
+        items = _queue_load()
+        with lock:
+            state["webhook_queue"] = len(items)
+        if not items:
+            time.sleep(2); continue
+        item = items[0]
+        try:
+            status, resp = _post_json("/trigger", item)
+            if status == 200 and resp.get("ok"):
+                _queue_save(items[1:])  # Osaka acked, drop from queue
+                with lock:
+                    state["webhook_last_ack_at"] = time.time()
+                    state["webhook_error"] = None
+                backoff = 5
+            else:
+                raise RuntimeError(f"ack {status} {resp}")
+        except Exception as e:
+            with lock:
+                state["webhook_error"] = f"{type(e).__name__}: {e}"[:300]
+            log("webhook push fail", e, "retry in", backoff)
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 300)
+
+def heartbeat_loop():
+    while True:
+        time.sleep(60)
+        if not WEBHOOK_URL or not WEBHOOK_TOKEN:
+            continue
+        with lock:
+            payload = {"type": "heartbeat", "ts": time.time(),
+                       "pools": len(state["pools"]), "screen_counts": state["screen_counts"],
+                       "screened_at": state["screened_at"], "ws_connected": state["ws_connected"],
+                       "ws_msgs": state["ws_msgs"], "ws_swaps": state["ws_swaps"],
+                       "triggers": state["triggers"], "webhook_queue": state["webhook_queue"]}
+        try:
+            status, resp = _post_json("/heartbeat", payload)
+            if status == 200 and resp.get("ok"):
+                with lock:
+                    state["webhook_heartbeat_at"] = time.time()
+        except Exception as e:
+            log("heartbeat fail", e)
+
 def record_trigger(trig):
     os.makedirs(DATA_DIR, exist_ok=True)
     with open(os.path.join(DATA_DIR, "triggers.jsonl"), "a") as f:
         f.write(json.dumps(trig, ensure_ascii=False) + "\n")
+    webhook_enqueue(trig)
     with lock:
         state["triggers"] += 1
         state["recent_triggers"] = (state["recent_triggers"] + [trig])[-50:]
@@ -395,7 +491,12 @@ class H(BaseHTTPRequestHandler):
                         "ws_connected": state["ws_connected"], "ws_msgs": state["ws_msgs"],
                         "ws_swaps": state["ws_swaps"], "ws_disconnects": state["ws_disconnects"],
                         "ws_last_msg_at": state["ws_last_msg_at"], "ws_error": state["ws_error"],
-                        "triggers": state["triggers"], "key_set": bool(KEY)}
+                        "triggers": state["triggers"], "key_set": bool(KEY),
+                        "webhook_queue": state["webhook_queue"],
+                        "webhook_last_ack_at": state["webhook_last_ack_at"],
+                        "webhook_heartbeat_at": state["webhook_heartbeat_at"],
+                        "webhook_error": state["webhook_error"],
+                        "webhook_set": bool(WEBHOOK_URL and WEBHOOK_TOKEN)}
         elif self.path == "/triggers":
             with lock:
                 body = {"recent": state["recent_triggers"]}
@@ -442,5 +543,7 @@ if __name__ == "__main__":
         print(json.dumps(run_screen(), ensure_ascii=False)); sys.exit(0)
     threading.Thread(target=screen_loop, daemon=True).start()
     threading.Thread(target=ws_loop, daemon=True).start()
+    threading.Thread(target=webhook_loop, daemon=True).start()
+    threading.Thread(target=heartbeat_loop, daemon=True).start()
     log("listening", PORT, "key_set", bool(KEY))
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
