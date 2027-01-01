@@ -1,192 +1,446 @@
-import json, os, threading, http.client, gzip, time, urllib.request, ssl, hashlib, re
-from http.server import BaseHTTPRequestHandler, HTTPServer
-TARGETS=[("看板","https://board.sheng.hidns.vip/"),("华为网关门","https://gw-sg.sheng.hidns.vip/v1/models"),("大阪网关","https://api.sheng.hidns.vip:8443/"),("GMGN首页","https://gmgn.ai/"),("GMGN轻接口","https://gmgn.ai/defi/quotation/v1/rank/sol/swaps/1h?orderby=swaps&direction=desc&filters[]=not_honeypot")]
-state={"checked_at":None,"results":[]}
-def check():
- while True:
-  res=[]
-  for name,url in TARGETS:
-   t=time.time()
-   try:
-    req=urllib.request.Request(url,headers={"User-Agent":"botkeep-probe/1.0"})
-    with urllib.request.urlopen(req,timeout=15) as r: code=r.status
-    res.append({"name":name,"url":url,"ok":code<500,"code":code,"ms":round((time.time()-t)*1000)})
-   except Exception as e:
-    code=getattr(e,"code",None)
-    res.append({"name":name,"url":url,"ok":bool(code and code<500),"code":code,"ms":round((time.time()-t)*1000),"error":str(e)[:120]})
-  state.update(checked_at=time.strftime("%Y-%m-%d %H:%M:%S 北京时间",time.gmtime(time.time()+8*3600)),results=res)
-  time.sleep(60)
+#!/usr/bin/env python3
+"""Dexploit shadow: hourly pool screen + WS subscribe + anomaly record-only.
+Pure stdlib. Key from env DEXPLOIT_API_KEY only. No TG, no buying.
+Screen: age>24h, mcap 10k-300k USD, vol24h>=1000 USD. Only qualified pools saved.
+"""
+import base64, collections, hashlib, json, os, socket, ssl, struct, sys
+import threading, time, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-bench={"checked_at":None,"docs_hash":None,"bio":None,"changes":[],"error":None}
-def bench_watch():
- base={}
- while True:
-  try:
-   docs=urllib.request.urlopen(urllib.request.Request("https://bench.markets/docs.md",headers={"User-Agent":"probe/1.0"}),timeout=15).read().decode("utf-8","ignore")
-   h=hashlib.sha256(docs.encode()).hexdigest()[:12]
-   cas=sorted(set(re.findall(r"[1-9A-HJ-NP-Za-km-z]{32,44}",docs)))
-   bio=""
-   try:
-    u=json.loads(urllib.request.urlopen(urllib.request.Request("https://api.vxtwitter.com/benchdotmarkets",headers={"User-Agent":"probe/1.0"}),timeout=15).read())
-    bio=u.get("description","")
-   except Exception: pass
-   now=time.strftime("%Y-%m-%d %H:%M:%S 北京时间",time.gmtime(time.time()+8*3600))
-   if base:
-    if h!=base.get("h"): bench["changes"].append(now+" docs.md 变化 "+str(base.get("h"))+"→"+h)
-    if bio and bio!=base.get("bio"): bench["changes"].append(now+" 官方号简介变化: "+bio[:120])
-    newca=[c for c in cas if c not in base.get("cas",[])]
-    if newca: bench["changes"].append(now+" docs 新出现疑似CA: "+",".join(newca[:3]))
-   else:
-    bench["changes"].append(now+" 基线建立 docs="+h+" 简介="+bio[:80])
-   base={"h":h,"bio":bio,"cas":cas}
-   bench.update(checked_at=now,docs_hash=h,bio=bio,error=None)
-   bench["changes"]=bench["changes"][-20:]
-  except Exception as e:
-   bench["error"]=str(e)[:120]
-  time.sleep(120)
+PORT = int(os.environ.get("PORT", "3000"))
+KEY = os.environ.get("DEXPLOIT_API_KEY", "")
+DATA_DIR = os.environ.get("DATA_DIR", "/tmp/dexploit-shadow")
+SCREEN_INTERVAL = int(os.environ.get("SCREEN_INTERVAL_SEC", "3600"))
+# trigger thresholds (record-only, tunable)
+TRIG_COUNT = int(os.environ.get("TRIG_COUNT_1M", "10"))
+TRIG_NET_SOL = float(os.environ.get("TRIG_NET_SOL_1M", "2"))
+TRIG_RISE_PCT = float(os.environ.get("TRIG_RISE_PCT_1M", "3"))
+TRIG_COOLDOWN = int(os.environ.get("TRIG_COOLDOWN_SEC", "600"))
 
-# 影子盯守轮转清单（动态）：每小时从大阪看板公开数据拉，新的自动进清单。
-# 口径：精选全部 + 新平台置顶 confirmed 未发平台币(pending)且有官网或官方号；去重上限60，Bench/POGO保底。
-FALLBACK=[
- {"name":"Bench","domain":"bench.markets","handle":"benchdotmarkets","group":"精选库"},
- {"name":"POGO","domain":"pogo.family","handle":"pogofam","group":"新平台置顶未发币"},
-]
-WATCHLIST=list(FALLBACK)
-rotation={"checked_at":None,"count":len(WATCHLIST),"items":[],"changes":[],"error":None,"list_updated_at":None,"list_source":None}
-def _now(): return time.strftime("%Y-%m-%d %H:%M:%S 北京时间",time.gmtime(time.time()+8*3600))
-def _domain(u):
- if not u: return None
- u=re.sub(r"^https?://","",str(u).strip()).split("/")[0].lower()
- return u[4:] if u.startswith("www.") else (u or None)
-def _handle(u):
- if not u: return None
- u=str(u).strip().rstrip("/")
- if "/" in u: u=u.split("/")[-1]
- return u.lstrip("@") or None
-def _fetch_confirmed():
- # launchpad-data.json 约10MB，confirmed 数组在文件前部(~167KB)：流式读到 observing 数组开始即停，不全量载入
- req=urllib.request.Request("https://board.sheng.hidns.vip/launchpad-data.json",headers={"User-Agent":"probe/1.0","Accept-Encoding":"gzip"})
- buf=b""
- import zlib; de=zlib.decompressobj(31)
- with urllib.request.urlopen(req,timeout=30) as r:
-  while len(buf)<600000:
-   try: chunk=r.read(65536)
-   except http.client.IncompleteRead as e: chunk=e.partial; buf+=de.decompress(chunk); break
-   if not chunk: break
-   buf+=de.decompress(chunk)
-   if b'"observing": [' in buf or b'"observing":[' in buf: break
- t=buf.decode("utf-8","ignore")
- m=re.search(r'"confirmed":\s*\[',t); j=m.end()-1
- depth=0; instr=False; esc=False
- for k in range(j,len(t)):
-  c=t[k]
-  if instr:
-   if esc: esc=False
-   elif c=='\\': esc=True
-   elif c=='"': instr=False
-  else:
-   if c=='"': instr=True
-   elif c=='[': depth+=1
-   elif c==']':
-    depth-=1
-    if depth==0: return json.loads(t[j:k+1])
- raise ValueError("confirmed 数组未读全")
-def _fetch_premium():
- req=urllib.request.Request("https://board.sheng.hidns.vip/cold-hot/hot.json",headers={"User-Agent":"probe/1.0","Accept-Encoding":"gzip"})
- raw=b""
- with urllib.request.urlopen(req,timeout=30) as r:
-  while True:
-   try: chunk=r.read(65536)
-   except http.client.IncompleteRead as e: raw+=e.partial; break
-   if not chunk: break
-   raw+=chunk
- hot=json.loads(gzip.decompress(raw).decode("utf-8","ignore"))
- out=[]
- for x in hot.get("projects",[])+hot.get("tokens",[]):
-  if x.get("state")!="精选": continue
-  om=x.get("officialMonitor") or {}
-  out.append({"name":x.get("name") or x.get("displayName") or "?","domain":_domain(x.get("website")),"handle":_handle(om.get("handle") or x.get("xLink") or x.get("author")),"group":"精选库"})
- return out
-def refresh_watchlist():
- global WATCHLIST
- while True:
-  try:
-   for _r in range(6):
-    try: items=_fetch_premium(); break
-    except Exception:
-     if _r==5: raise
-     time.sleep(3)
-   for _r in range(6):
-    try: _conf=_fetch_confirmed(); break
-    except Exception:
-     if _r==5: raise
-     time.sleep(3)
-   for x in _conf:
-    if x.get("platform_coin_status")!="pending": continue
-    d=_domain(x.get("website") or x.get("domain")); h=_handle(x.get("twitter_handle"))
-    if not d and not h: continue
-    items.append({"name":x.get("platform_name") or d or h,"domain":d,"handle":h,"group":"新平台置顶未发币"})
-   for f in FALLBACK:
-    if not any((i["domain"] and i["domain"]==f["domain"]) or (i["handle"] and i["handle"]==f["handle"]) for i in items): items.append(dict(f))
-   seen=set(); ded=[]
-   for i in items:
-    key=(i["domain"] or "",i["handle"] or i["name"].lower())
-    if key in seen: continue
-    seen.add(key); ded.append(i)
-   WATCHLIST=ded[:60]
-   rotation.update(count=len(WATCHLIST),list_updated_at=_now(),list_source="board.sheng.hidns.vip hot.json+launchpad-data.json",error=None)
-  except Exception as e:
-   rotation["error"]="清单拉取失败保留旧清单:"+str(e)[:100]
-  time.sleep(3600)
-def rotation_watch():
- base={}
- while True:
-  items=[]
-  for w in list(WATCHLIST):
-   entry=dict(w,site_hash=None,bio=None,error=None); cas=[]
-   if w.get("domain"):
-    try:
-     html=urllib.request.urlopen(urllib.request.Request("https://"+w["domain"]+"/",headers={"User-Agent":"probe/1.0"}),timeout=15).read().decode("utf-8","ignore")
-     _t=re.sub(r"(?is)<(script|style|noscript).*?</\1>"," ",html); _t=re.sub(r"(?s)<[^>]+>"," ",_t); _t=re.sub(r"[0-9][0-9,.]*","#",_t); _t=re.sub(r"\s+"," ",_t).strip()
-     entry["site_hash"]=hashlib.sha256(_t.encode()).hexdigest()[:12]
-     cas=sorted(set(re.findall(r"0x[0-9a-fA-F]{40}|[1-9A-HJ-NP-Za-km-z]{32,44}",html)))
-    except Exception as e: entry["error"]="官网:"+str(e)[:80]
-   if w.get("handle"):
-    time.sleep(5)
-    for _try in range(2):
-     try:
-      u=json.loads(urllib.request.urlopen(urllib.request.Request("https://api.vxtwitter.com/"+w["handle"],headers={"User-Agent":"probe/1.0"}),timeout=15).read())
-      entry["bio"]=u.get("description",""); break
-     except Exception as e:
-      if _try==1: entry["error"]=(entry["error"] or "")+" 推特:"+str(e)[:80]
-      time.sleep(5)
-   now=_now(); key=w["name"]; old=base.get(key)
-   if old:
-    if entry["site_hash"] and old.get("site_hash") and entry["site_hash"]!=old["site_hash"]:
-     rotation["changes"].append(now+" "+key+" 官网首页变化 "+old["site_hash"]+"→"+entry["site_hash"])
-    if entry["bio"] and old.get("bio") and entry["bio"]!=old["bio"]:
-     rotation["changes"].append(now+" "+key+" 官方号简介变化: "+entry["bio"][:120])
-    newca=[c for c in cas if c not in old.get("cas",[])]
-    if newca: rotation["changes"].append(now+" "+key+" 官网新出现疑似CA: "+",".join(newca[:3]))
-    base[key]={"site_hash":entry["site_hash"] or old.get("site_hash"),"bio":entry["bio"] or old.get("bio"),"cas":cas or old.get("cas",[])}
-   else:
-    rotation["changes"].append(now+" "+key+" 基线建立 官网="+(entry["site_hash"] or "-")+" 简介="+(entry["bio"] or "-")[:80])
-    base[key]={"site_hash":entry["site_hash"],"bio":entry["bio"],"cas":cas}
-   items.append(entry); time.sleep(2)
-  rotation.update(checked_at=_now(),items=items,count=len(items))
-  rotation["changes"]=rotation["changes"][-30:]
-  time.sleep(120)
+QUOTE_SYMS = {"SOL", "WSOL", "USDC", "USDT", "USD1", "USDS", "PYUSD", "FDUSD", "DAI"}
+QUOTE_MINTS = {
+    "So11111111111111111111111111111111111111112",
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+    "USD1ttGY1N17NEEHLmELoaybftRBUSErhqYiQzvEmuB",
+    "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo",
+}
+
+state = {
+    "started_at": time.time(), "pools": [], "screened_at": None,
+    "screen_error": None, "screen_counts": {},
+    "ws_connected": False, "ws_msgs": 0, "ws_swaps": 0, "ws_disconnects": 0,
+    "ws_last_msg_at": None, "ws_error": None,
+    "triggers": 0, "recent_triggers": [],
+}
+lock = threading.Lock()
+windows = {}          # pool -> deque[(ts, is_buy, sol, price)]
+last_trig = {}        # pool -> ts
+pool_meta = {}        # address -> pool dict
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True, file=sys.stderr)
+
+def get_json(url, tries=5):
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "dexploit-shadow/1.0",
+                                                       "Accept-Encoding": "gzip"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                raw = r.read()
+                if r.headers.get("Content-Encoding") == "gzip":
+                    import gzip
+                    raw = gzip.decompress(raw)
+                return json.loads(raw)
+        except Exception:
+            if i == tries - 1:
+                raise
+            time.sleep(2 * (i + 1))
+
+def qualified(age_sec, mcap, vol24):
+    return (age_sec is not None and age_sec > 24 * 3600
+            and mcap is not None and 10000 <= mcap <= 300000
+            and vol24 is not None and vol24 >= 1000)
+
+# ---------- screening ----------
+def screen_meteora(now):
+    out, page = [], 1
+    while True:
+        j = get_json(f"https://dlmm.datapi.meteora.ag/pools?page={page}&page_size=1000")
+        rows = j.get("data") or []
+        # API sorts by 24h volume desc: stop once a whole page is below threshold
+        if rows and all(((p.get("volume") or {}).get("24h") or 0) < 1000 for p in rows):
+            break
+        for p in rows:
+            vol = (p.get("volume") or {}).get("24h") or 0
+            if vol < 1000:
+                continue
+            toks = [p.get("token_x") or {}, p.get("token_y") or {}]
+            non = [t for t in toks if (t.get("symbol") or "").upper() not in QUOTE_SYMS and t.get("market_cap")]
+            if not non:
+                continue
+            t = min(non, key=lambda x: x["market_cap"])
+            age = now - (p.get("created_at") or 0) / 1000 if p.get("created_at") else None
+            if qualified(age, t["market_cap"], vol):
+                out.append({"dex": "meteora", "address": p["address"], "name": p.get("name"),
+                            "mcap": round(t["market_cap"]), "vol24": round(vol),
+                            "age_days": round(age / 86400, 1)})
+        if page >= (j.get("pages") or page):
+            break
+        page += 1
+    return out
+
+def screen_raydium_candidates():
+    out, page = [], 1
+    while True:
+        j = get_json("https://api-v3.raydium.io/pools/info/list?poolType=all"
+                     f"&poolSortField=volume24h&sortType=desc&pageSize=1000&page={page}")
+        d = (j.get("data") or {}).get("data") or []
+        if not d:
+            break
+        out += [x for x in d if ((x.get("day") or {}).get("volume") or 0) >= 1000]
+        if ((d[-1].get("day") or {}).get("volume") or 0) < 1000:
+            break
+        page += 1
+        time.sleep(0.3)
+    return out
+
+def screen_orca_candidates():
+    out, cursor = [], None
+    while True:
+        url = "https://api.orca.so/v2/solana/pools?limit=50" + (f"&after={cursor}" if cursor else "")
+        j = get_json(url)
+        d = j.get("data") or []
+        if not d:
+            break
+        def vol(x):
+            return float(((x.get("stats") or {}).get("24h") or {}).get("volume") or 0)
+        out += [x for x in d if vol(x) >= 1000]
+        cursor = (j.get("meta") or {}).get("cursor", {}).get("next")
+        if vol(d[-1]) < 1000 or not cursor:
+            break
+        time.sleep(0.2)
+    return out
+
+def jup_mcap(mints):
+    out, mints = {}, list(dict.fromkeys(mints))
+    for i in range(0, len(mints), 50):
+        try:
+            j = get_json("https://lite-api.jup.ag/tokens/v2/search?query=" + ",".join(mints[i:i + 50]))
+            for t in j:
+                if t.get("mcap"):
+                    out[t["id"]] = t["mcap"]
+        except Exception as e:
+            log("jup chunk fail", i, e)
+        time.sleep(0.25)
+    return out
+
+def dex_created(addrs):
+    out = {}
+    for i in range(0, len(addrs), 10):
+        try:
+            j = get_json("https://api.dexscreener.com/latest/dex/pairs/solana/" + ",".join(addrs[i:i + 10]))
+            for pr in j.get("pairs") or []:
+                if pr.get("pairCreatedAt"):
+                    out[pr["pairAddress"]] = pr["pairCreatedAt"] / 1000
+        except Exception as e:
+            log("dex chunk fail", i, e)
+        time.sleep(0.3)
+    return out
+
+def screen_raydium_orca(now):
+    ray = screen_raydium_candidates()
+    orca = screen_orca_candidates()
+    def nonquote(mints):
+        return [m for m in mints if m not in QUOTE_MINTS]
+    mints = [m for x in ray for m in nonquote([x["mintA"]["address"], x["mintB"]["address"]])]
+    mints += [m for x in orca for m in nonquote([x["tokenMintA"], x["tokenMintB"]])]
+    mcaps = jup_mcap(mints)
+    def pool_mcap(ms):
+        vals = [mcaps[m] for m in nonquote(ms) if m in mcaps]
+        return min(vals) if vals else None
+    ray_pass = [(x, pool_mcap([x["mintA"]["address"], x["mintB"]["address"]])) for x in ray]
+    ray_pass = [(x, m) for x, m in ray_pass if m and 10000 <= m <= 300000]
+    orca_pass = [(x, pool_mcap([x["tokenMintA"], x["tokenMintB"]])) for x in orca]
+    orca_pass = [(x, m) for x, m in orca_pass if m and 10000 <= m <= 300000]
+    need_age = [x["address"] for x, _ in orca_pass]
+    need_age += [x["id"] for x, _ in ray_pass if not int(x.get("openTime") or 0)]
+    created = dex_created(need_age) if need_age else {}
+    out = []
+    for x, m in ray_pass:
+        ot = int(x.get("openTime") or 0) or created.get(x["id"])
+        vol = (x.get("day") or {}).get("volume") or 0
+        if ot and qualified(now - ot, m, vol):
+            out.append({"dex": "raydium", "address": x["id"],
+                        "name": (x["mintA"].get("symbol") or "?") + "/" + (x["mintB"].get("symbol") or "?"),
+                        "mcap": round(m), "vol24": round(vol), "age_days": round((now - ot) / 86400, 1)})
+    for x, m in orca_pass:
+        c = created.get(x["address"])
+        vol = float(((x.get("stats") or {}).get("24h") or {}).get("volume") or 0)
+        if c and qualified(now - c, m, vol):
+            out.append({"dex": "orca", "address": x["address"],
+                        "name": (x["tokenA"].get("symbol") or "?") + "/" + (x["tokenB"].get("symbol") or "?"),
+                        "mcap": round(m), "vol24": round(vol), "age_days": round((now - c) / 86400, 1)})
+    return out
+
+def run_screen():
+    now = time.time()
+    pools = screen_meteora(now) + screen_raydium_orca(now)
+    # dedupe by address, keep first
+    seen, uniq = set(), []
+    for p in pools:
+        if p["address"] not in seen:
+            seen.add(p["address"]); uniq.append(p)
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = os.path.join(DATA_DIR, "pools.json.tmp")
+    with open(tmp, "w") as f:
+        json.dump({"screened_at": now, "pools": uniq}, f)
+    os.replace(tmp, os.path.join(DATA_DIR, "pools.json"))  # only qualified, overwrite old
+    counts = collections.Counter(p["dex"] for p in uniq)
+    with lock:
+        state["pools"] = uniq
+        state["screened_at"] = now
+        state["screen_error"] = None
+        state["screen_counts"] = dict(counts)
+        pool_meta.clear(); pool_meta.update({p["address"]: p for p in uniq})
+    log("screen done", len(uniq), dict(counts))
+    return uniq
+
+def screen_loop():
+    while True:
+        try:
+            run_screen()
+        except Exception as e:
+            with lock:
+                state["screen_error"] = f"{type(e).__name__}: {e}"[:300]
+            log("screen fail", e)
+        time.sleep(SCREEN_INTERVAL)
+
+# ---------- trigger logic (record-only) ----------
+def on_swap(pool, ts, is_buy, sol, price):
+    """Returns trigger dict or None. Pure logic, fake-stream testable."""
+    dq = windows.setdefault(pool, collections.deque())
+    dq.append((ts, is_buy, sol or 0.0, price))
+    while dq and dq[0][0] < ts - 60:
+        dq.popleft()
+    if len(dq) < TRIG_COUNT:
+        return None
+    net = sum(s if b else -s for _, b, s, _ in dq)
+    prices = [p for _, _, _, p in dq if p]
+    rise = (prices[-1] / prices[0] - 1) * 100 if len(prices) >= 2 and prices[0] else 0.0
+    if net < TRIG_NET_SOL or rise < TRIG_RISE_PCT:
+        return None
+    if ts - last_trig.get(pool, 0) < TRIG_COOLDOWN:
+        return None
+    last_trig[pool] = ts
+    meta = pool_meta.get(pool) or {}
+    return {"ts": ts, "pool": pool, "dex": meta.get("dex"), "name": meta.get("name"),
+            "count_1m": len(dq), "net_sol_1m": round(net, 4), "rise_pct_1m": round(rise, 2),
+            "mcap_at_screen": meta.get("mcap"), "vol24_at_screen": meta.get("vol24")}
+
+def record_trigger(trig):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(os.path.join(DATA_DIR, "triggers.jsonl"), "a") as f:
+        f.write(json.dumps(trig, ensure_ascii=False) + "\n")
+    with lock:
+        state["triggers"] += 1
+        state["recent_triggers"] = (state["recent_triggers"] + [trig])[-50:]
+    log("TRIGGER", json.dumps(trig, ensure_ascii=False))
+
+# ---------- minimal WS client (stdlib) ----------
+class WS:
+    def __init__(self, host, path, headers):
+        self.sock = ssl.create_default_context().wrap_socket(
+            socket.create_connection((host, 443), timeout=30), server_hostname=host)
+        key = base64.b64encode(os.urandom(16)).decode()
+        lines = [f"GET {path} HTTP/1.1", f"Host: {host}", "Upgrade: websocket",
+                 "Connection: Upgrade", f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13"]
+        lines += [f"{k}: {v}" for k, v in headers.items()]
+        self.sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("handshake closed")
+            buf += chunk
+        head, self.buf = buf.split(b"\r\n\r\n", 1)
+        if b" 101" not in head.split(b"\r\n")[0]:
+            raise ConnectionError("handshake: " + head.split(b"\r\n")[0].decode(errors="replace"))
+        self.sock.settimeout(90)
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def send_text(self, text):
+        data = text.encode()
+        mask = os.urandom(4)
+        head = bytearray([0x81])
+        if len(data) < 126:
+            head.append(0x80 | len(data))
+        elif len(data) < 65536:
+            head.append(0x80 | 126); head += struct.pack(">H", len(data))
+        else:
+            head.append(0x80 | 127); head += struct.pack(">Q", len(data))
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self.sock.sendall(bytes(head) + mask + masked)
+
+    def send_pong(self, payload=b""):
+        mask = os.urandom(4)
+        head = bytes([0x8A, 0x80 | len(payload)])
+        self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def recv_text(self):
+        payload, opcode0 = b"", None
+        while True:
+            b1, b2 = self._read(2)
+            fin, opcode = b1 & 0x80, b1 & 0x0F
+            ln = b2 & 0x7F
+            if ln == 126:
+                ln = struct.unpack(">H", self._read(2))[0]
+            elif ln == 127:
+                ln = struct.unpack(">Q", self._read(8))[0]
+            mask = self._read(4) if b2 & 0x80 else None
+            data = self._read(ln) if ln else b""
+            if mask:
+                data = bytes(c ^ mask[i % 4] for i, c in enumerate(data))
+            if opcode == 9:
+                self.send_pong(data); continue
+            if opcode == 8:
+                raise ConnectionError("close frame")
+            if opcode in (1, 2):
+                opcode0, payload = opcode, data
+            elif opcode == 0:
+                payload += data
+            if fin and opcode0 is not None:
+                return payload.decode(errors="replace")
+
+    def close(self):
+        try: self.sock.close()
+        except Exception: pass
+
+def ws_loop():
+    if not KEY:
+        with lock:
+            state["ws_error"] = "DEXPLOIT_API_KEY not set"
+        log("no key, ws idle")
+        return
+    backoff = 2
+    while True:
+        with lock:
+            addrs = [p["address"] for p in state["pools"]]
+            screened_at = state["screened_at"]
+        if not addrs:
+            time.sleep(10); continue
+        ws = None
+        try:
+            ws = WS("ws.dexploit.dev", "/ws/swaps",
+                    {"X-API-Key": KEY, "Authorization": f"Bearer {KEY}"})
+            ws.send_text(json.dumps({"type": "subscribe", "filters": {"pools": addrs}}))
+            with lock:
+                state["ws_connected"] = True; state["ws_error"] = None
+            log("ws subscribed", len(addrs), "pools")
+            backoff = 2
+            while True:
+                raw = ws.recv_text()
+                now = time.time()
+                with lock:
+                    state["ws_msgs"] += 1; state["ws_last_msg_at"] = now
+                    new_screen = state["screened_at"] != screened_at
+                if new_screen:
+                    log("new screen, resubscribe")
+                    break
+                try:
+                    t = json.loads(raw)
+                except Exception:
+                    continue
+                if t.get("type") != "swap":
+                    continue
+                with lock:
+                    state["ws_swaps"] += 1
+                trig = on_swap(t.get("pool_address"), float(t.get("timestamp") or now),
+                               t.get("swap_type") == "buy" or bool(t.get("is_buy")),
+                               float(t.get("sol_amount") or 0),
+                               float(t.get("price_sol") or 0) or None)
+                if trig:
+                    record_trigger(trig)
+        except Exception as e:
+            with lock:
+                state["ws_disconnects"] += 1
+                state["ws_error"] = f"{type(e).__name__}: {e}"[:300]
+            log("ws error", e, "retry in", backoff)
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 120)
+        finally:
+            with lock:
+                state["ws_connected"] = False
+            if ws:
+                ws.close()
+
+# ---------- HTTP ----------
 class H(BaseHTTPRequestHandler):
- def do_GET(self):
-  if self.path.startswith("/healthz"):
-   body=json.dumps({**state,"bench":bench,"rotation":rotation},ensure_ascii=False).encode(); ct="application/json"
-  else:
-   rows="".join(f"<tr><td>{r['name']}</td><td>{'✅ 活着' if r['ok'] else '❌ 异常'}</td><td>{r['code'] or '-'}</td><td>{r['ms']}ms</td></tr>" for r in state["results"]) or "<tr><td>首次检查中…</td></tr>"
-   body=f"<!doctype html><meta charset=utf-8><title>外部探活</title><body style='font-family:sans-serif;max-width:640px;margin:40px auto;padding:0 16px'><h2>外部探活小站</h2><p>外部视角，每分钟只读检查。最近检查：{state['checked_at'] or '…'}</p><table border=1 cellspacing=0 cellpadding=8>{rows}</table><h3>Bench 影子盯守</h3><p>最近检查：{bench['checked_at'] or '…'}<br>docs 哈希：{bench['docs_hash'] or '-'}<br>官方号简介：{bench['bio'] or '-'}</p><ul>{"".join(f"<li>{c}</li>" for c in bench['changes'][-10:])}</ul><h3>影子盯守轮转（精选+新平台置顶未发币）</h3><p>清单 {rotation['count']} 个（每小时自动更新，来源更新：{rotation['list_updated_at'] or '…'}），最近轮转：{rotation['checked_at'] or '…'}</p><ul>{"".join(f"<li>{i['name']}（{i['group']}）{i['domain'] or '-'} @{i['handle'] or '-'} 官网哈希 {i['site_hash'] or '-'} 简介 {(i['bio'] or '-')[:80]}</li>" for i in rotation['items'])}</ul><p>最近变化：</p><ul>{"".join(f"<li>{c}</li>" for c in rotation['changes'][-10:])}</ul></body>".encode(); ct="text/html; charset=utf-8"
-  self.send_response(200); self.send_header("Content-Type",ct); self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
- def log_message(self,*a): pass
-threading.Thread(target=check,daemon=True).start()
-threading.Thread(target=bench_watch,daemon=True).start()
-threading.Thread(target=refresh_watchlist,daemon=True).start()
-threading.Thread(target=rotation_watch,daemon=True).start()
-HTTPServer(("0.0.0.0",int(os.environ.get("PORT","8080"))),H).serve_forever()
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        if self.path == "/healthz":
+            with lock:
+                body = {"ok": True, "uptime_sec": round(time.time() - state["started_at"]),
+                        "pools": len(state["pools"]), "screen_counts": state["screen_counts"],
+                        "screened_at": state["screened_at"], "screen_error": state["screen_error"],
+                        "ws_connected": state["ws_connected"], "ws_msgs": state["ws_msgs"],
+                        "ws_swaps": state["ws_swaps"], "ws_disconnects": state["ws_disconnects"],
+                        "ws_last_msg_at": state["ws_last_msg_at"], "ws_error": state["ws_error"],
+                        "triggers": state["triggers"], "key_set": bool(KEY)}
+        elif self.path == "/triggers":
+            with lock:
+                body = {"recent": state["recent_triggers"]}
+        elif self.path == "/pools":
+            with lock:
+                body = {"screened_at": state["screened_at"], "pools": state["pools"]}
+        else:
+            self.send_response(404); self.end_headers(); return
+        data = json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+# ---------- selftest (fake stream, no key, no network) ----------
+def selftest():
+    assert qualified(25 * 3600, 50000, 1500)
+    assert not qualified(3600, 50000, 1500)       # too young
+    assert not qualified(25 * 3600, 5000, 1500)   # mcap low
+    assert not qualified(25 * 3600, 50000, 500)   # vol low
+    assert not qualified(None, 50000, 1500)
+    pool_meta["POOL1"] = {"dex": "raydium", "name": "X/SOL", "mcap": 50000, "vol24": 2000}
+    trig = None
+    for i in range(12):  # fake stream: 12 buys, net 3 SOL, price +10%
+        trig = on_swap("POOL1", 1000 + i * 3, True, 0.25, 1.0 + i * 0.01) or trig
+    assert trig and trig["count_1m"] >= 10 and trig["net_sol_1m"] >= 2, trig
+    # cooldown: immediate repeat must not retrigger
+    assert on_swap("POOL1", 1040, True, 1.0, 1.2) is None
+    # weak flow: sells, no trigger
+    for i in range(15):
+        assert on_swap("POOL2", 2000 + i, False, 0.1, 1.0) is None
+    # window expiry: old swaps drop out
+    windows.clear(); last_trig.clear()
+    for i in range(9):
+        on_swap("POOL3", 3000 + i, True, 1.0, 1.0 + i * 0.02)
+    assert on_swap("POOL3", 3200, True, 1.0, 1.3) is None  # only 1 in window
+    print("selftest OK", json.dumps(trig, ensure_ascii=False))
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        selftest(); sys.exit(0)
+    if "--screen-once" in sys.argv:
+        print(json.dumps(run_screen(), ensure_ascii=False)); sys.exit(0)
+    threading.Thread(target=screen_loop, daemon=True).start()
+    threading.Thread(target=ws_loop, daemon=True).start()
+    log("listening", PORT, "key_set", bool(KEY))
+    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
